@@ -1,17 +1,22 @@
 #pragma once
 #include <functional>
+#include <iterator>
 #include <list>
 #include <map>
 #include <optional>
 #include <stdexcept>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 #include "order.hpp"
 
 class OrderBook {
 public:
-    // Rests the order; no matching yet. Throws std::invalid_argument and
-    // leaves the book unchanged if the order is invalid.
+    OrderBook() = default; // making an empty book
+    // Not copyable: orders_ holds iterators into this book's own lists, so a
+    // copy's iterators would point into the original.
+    OrderBook(const OrderBook&) = delete; // making a new book as a copy
+    OrderBook& operator=(const OrderBook&) = delete; // copying over an existing book
+
     void add(const Order& order) {
         // 1. Validate. Nothing is changed until every check passes.
         if (order.side == Side::None) {
@@ -20,23 +25,53 @@ public:
         if (order.quantity <= 0) {
             throw std::invalid_argument("order quantity must be positive");
         }
-        if (ids_.contains(order.id)) {
+        if (orders_.contains(order.id)) {
             throw std::invalid_argument("duplicate order id");
         }
 
         // 2. Add the order to the back of its price level ([] creates the
-        //    level if needed), then record its id.
+        //    level if needed), then record where it lives. end() is one past
+        //    the last element, so std::prev(end()) is the order just added.
         // TODO: not all or nothing if memory runs out (std::bad_alloc) partway.
         if (order.side == Side::Buy) {
-            bids_[order.price].push_back(order);
+            auto& level = bids_[order.price];
+            level.push_back(order);
+            orders_.emplace(order.id, Locator{order.side, order.price, std::prev(level.end())});
         } else if (order.side == Side::Sell) {
-            asks_[order.price].push_back(order);
+            auto& level = asks_[order.price];
+            level.push_back(order);
+            orders_.emplace(order.id, Locator{order.side, order.price, std::prev(level.end())});
         } else {
             // Not Buy, Sell or None: a corrupted value such as
             // static_cast<Side>(7).
             throw std::invalid_argument("order side is not a valid Side value");
         }
-        ids_.insert(order.id);
+    }
+
+    bool cancel(OrderId id) {
+        auto found = orders_.find(id); // find returns an iterator to an entry in the map. auto lets compiler work out the long iterator type
+        if (found == orders_.end()) {
+            return false;
+        }
+        // found -> first is the OrderId, found -> second is the Locator -> .side, .price, .it
+        const Locator& loc = found->second;
+        if (loc.side == Side::Buy) {
+            auto level_iterator = bids_.find(loc.price);
+            auto& list = level_iterator->second;
+            list.erase(loc.it); // cancellation of the iterator O(1)
+            if (list.empty()) {
+                bids_.erase(level_iterator);
+            }
+        } else {
+            auto level_iterator = asks_.find(loc.price);
+            auto& list = level_iterator->second;
+            list.erase(loc.it); // cancellation of the iterator O(1)
+            if (list.empty()) {
+                asks_.erase(level_iterator);
+            }
+        }
+        orders_.erase(found);
+        return true;
     }
     std::optional<Price> best_bid() const {
         if (bids_.empty()) return std::nullopt;
@@ -70,6 +105,14 @@ private:
     std::map<Price, std::list<Order>, std::greater<Price>> bids_;
     // Asks: lowest price first (default std::less), so begin() is the best ask.
     std::map<Price, std::list<Order>> asks_;
-    // Ids of orders already in the book, to reject duplicates.
-    std::unordered_set<OrderId> ids_;
+
+    // struct for locating the order in O(1) time
+    struct Locator {
+        Side side; // which map
+        Price price; // which level 
+        std::list<Order>::iterator it; // which node
+    };
+
+    // Order mapping in the book, for O(1) cancels
+    std::unordered_map<OrderId, Locator> orders_;
 };

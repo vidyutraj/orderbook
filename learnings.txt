@@ -152,20 +152,70 @@ Why it matters for the order book
     the id can be used again if it was rolled back.
 
 
+[2026-12-24] Cancel by id (include/order_book.hpp)
+--------------------------------------------------
+
+1) The problem: cancel(id) only gets an id, not a side or price
+  ids_ (unordered_set) only knew THAT an order exists. orders_
+  (unordered_map<OrderId, Locator>) also knows WHERE it is:
+      struct Locator { Side side; Price price; std::list<Order>::iterator it; };
+  add() saves the Locator right after push_back. end() is one past the last
+  element, so std::prev(level.end()) is the order just added.
+
+2) erase(iterator), not remove(value)
+  list.remove(value) walks the whole list looking for matches.
+  list.erase(loc.it) goes straight to the node.
+  An iterator only works with the container it came from:
+      list.erase(loc.it)            the order
+      bids_.erase(level_iterator)   the price level, if now empty
+      orders_.erase(found)          the id's entry
+  An empty level must go, or best_bid/best_ask would report a price with no
+  orders.
+
+3) orders_.erase(found) comes last
+  loc is a reference into that entry. Erasing it first would leave loc
+  pointing at freed memory (same kind of bug as diag1.cpp).
+
+4) Why std::list for each level, not std::vector
+  List iterators stay valid until that element is erased. Vector iterators
+  can be invalidated when it grows or when an earlier element is erased, so
+  a saved one could go bad.
+
+5) What cancel really costs
+  O(1) average id lookup + O(log P) std::map lookup of the level (P = price
+  levels on that side) + O(1) list erase. Not strictly O(1), but it does not
+  depend on how many orders are queued at the price.
+
+6) OrderBook is not copyable
+  A copy's saved iterators would point into the original book's lists.
+  `= delete` on the copy constructor and copy assignment makes copying a
+  compile error. `OrderBook() = default;` is then needed, because declaring
+  any constructor stops the compiler from providing the default one.
+
+7) Decision: a cancelled id can be reused
+  Ids only have to be unique among orders in the book now. Downside: a late
+  cancel meant for the old order could hit the new one.
+
+8) Testing
+  - A test needs arrange, act AND assert. Setup alone always passes.
+  - cancel takes an order's id, not its position in the queue.
+  - Test both sides: the buy-only version returned true for a sell but left
+    it in the book.
+
+
 CURRENT STATUS [2026-12-24]
 ---------------------------
 Done
-  - Order types, add() with validation, best_bid, best_ask,
-    orders_at. 13 tests pass under ASan + UBSan.
+  - Order types, add() with validation, cancel, best_bid, best_ask,
+    orders_at. 18 tests pass under ASan + UBSan.
 
 Not done yet
   - No matching: a buy at 105 rests next to a sell at 103 (crossed book).
-  - No cancel: ids_ knows an id exists, but not where the order is.
+  - add() is not all or nothing if memory runs out (TODO in the code).
   - Tests don't check stored quantity, or arrival order on the sell side.
 
 Next
-  1. Cancel: replace ids_ with an unordered_map from id to side, price and
-     list iterator. Erase the price level when its last order is removed.
-  2. Matching: fill against the other side while prices cross, return the
-     trades, rest what is left.
-  3. v2: benchmark a Release build with SANITIZE=OFF before optimizing.
+  1. Matching: fill against the other side while prices cross, return the
+     trades, rest what is left. Fully filled orders need the same cleanup as
+     cancel.
+  2. v2: benchmark a Release build with SANITIZE=OFF before optimizing.
