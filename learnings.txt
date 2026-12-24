@@ -128,6 +128,7 @@ Why it matters for the order book
   - unordered_set rejects duplicate ids in O(1) on average.
 
 2) add() is all or nothing (strong exception guarantee)
+  (First version, commit 02a2e0e. Later simplified, see the cancel entry.)
   - Validate first: side, quantity > 0, id not already used.
   - Do work that can throw before changing the book: allocate the list node
     in a local list.
@@ -150,20 +151,59 @@ Why it matters for the order book
     the id can be used again if it was rolled back.
 
 
+[2026-12-24] Cancel (include/order_book.hpp)
+--------------------------------------------
+
+Why it matters
+  Market makers cancel and resend quotes whenever the price moves, so
+  cancels far outnumber trades. Cancel has to be fast.
+
+1) ids_ (unordered_set) became orders_ (unordered_map<OrderId, Locator>)
+      struct Locator { Side side; Price price; std::list<Order>::iterator it; };
+  - The set only knew THAT an order exists. The map also knows WHERE it is,
+    so cancel doesn't search every level.
+  - This works because std::list iterators stay valid until that element is
+    erased.
+
+2) cancel(id)
+  - Unknown id -> return false.
+  - Erase the order from its level. If the level is now empty, erase the
+    level too, or best_bid/best_ask would report a price with no orders.
+  - Erase the orders_ entry LAST: loc is a reference into it, so erasing it
+    first would be a use-after-free.
+  - Cost: O(1) average id lookup + O(log P) map lookup of the level
+    (P = price levels on that side) + O(1) list erase. It does not depend
+    on how many orders are queued at the price.
+
+3) Decision: a cancelled id can be reused
+  Ids only have to be unique among orders in the book now. Downside: a late
+  cancel meant for the old order could hit the new one.
+
+4) add(): push_back instead of splice, for now
+  - push_back, then save std::prev(level.end()) (end() is one past the last
+    element, so one step back is the order just added).
+  - Simpler, but not safe if memory runs out partway: it can leave an empty
+    level, or an order that can't be cancelled. The splice version avoids
+    this by doing everything that can fail before the final step.
+
+5) OrderBook is not copyable
+  A copied book's iterators would still point into the original's lists.
+  Deleting the copy operations makes that a compile error.
+
+
 CURRENT STATUS [2026-12-24]
 ---------------------------
 Done
-  - Order types, add() with validation and rollback, best_bid, best_ask,
-    orders_at. 13 tests pass under ASan + UBSan.
+  - Order types, add() with validation, cancel, best_bid, best_ask,
+    orders_at. 19 tests pass under ASan + UBSan.
 
 Not done yet
   - No matching: a buy at 105 rests next to a sell at 103 (crossed book).
-  - No cancel: ids_ knows an id exists, but not where the order is.
+  - add() is not all or nothing if memory runs out (TODO in the code).
   - Tests don't check stored quantity, or arrival order on the sell side.
 
 Next
-  1. Cancel: replace ids_ with an unordered_map from id to side, price and
-     list iterator. Erase the price level when its last order is removed.
-  2. Matching: fill against the other side while prices cross, return the
-     trades, rest what is left.
-  3. v2: benchmark a Release build with SANITIZE=OFF before optimizing.
+  1. Matching: fill against the other side while prices cross, return the
+     trades, rest what is left. Fully filled orders need the same cleanup
+     as cancel (level and orders_ entry).
+  2. v2: benchmark a Release build with SANITIZE=OFF before optimizing.
