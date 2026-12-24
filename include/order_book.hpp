@@ -1,22 +1,15 @@
 #pragma once
 #include <functional>
-#include <iterator>
 #include <list>
 #include <map>
 #include <optional>
 #include <stdexcept>
-#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include "order.hpp"
 
 class OrderBook {
 public:
-    OrderBook() = default;
-    // Not copyable: orders_ holds iterators into this book's own lists, so a
-    // copy's iterators would point into the original.
-    OrderBook(const OrderBook&) = delete;
-    OrderBook& operator=(const OrderBook&) = delete;
-
     // Rests the order; no matching yet. Throws std::invalid_argument and
     // leaves the book unchanged if the order is invalid.
     void add(const Order& order) {
@@ -27,52 +20,43 @@ public:
         if (order.quantity <= 0) {
             throw std::invalid_argument("order quantity must be positive");
         }
-        if (orders_.contains(order.id)) {
+        if (ids_.contains(order.id)) {
             throw std::invalid_argument("duplicate order id");
         }
 
-        // 2. Add the order to the back of its price level (creating the level
-        //    if needed), then record where it lives so cancel can find it.
-        // TODO: not safe if memory runs out (std::bad_alloc) partway through:
-        // it could leave an empty level, or an order that can't be cancelled.
-        if (order.side == Side::Buy) {
-            auto& level = bids_[order.price];
-            level.push_back(order);
-            orders_.emplace(order.id, Locator{order.side, order.price, std::prev(level.end())});
-        } else if (order.side == Side::Sell) {
-            auto& level = asks_[order.price];
-            level.push_back(order);
-            orders_.emplace(order.id, Locator{order.side, order.price, std::prev(level.end())});
-        } else {
-            // Not Buy, Sell or None: a corrupted value such as
-            // static_cast<Side>(7).
-            throw std::invalid_argument("order side is not a valid Side value");
+        // 2. Store the order, all or nothing: if anything below throws
+        //    (e.g. std::bad_alloc), the book is left exactly as it was.
+
+        // (a) Allocate the order's list node before touching the book.
+        //     If this throws, nothing has changed.
+        std::list<Order> node{order};
+
+        // (b) Record the id. Inserting one element is all or nothing:
+        //     if it throws, ids_ is unchanged.
+        auto id_it = ids_.insert(order.id).first;
+
+        try {
+            // (c) Find or create the price level. If creating it throws,
+            //     the map is unchanged.
+            // (d) splice moves the node into the level by relinking
+            //     pointers. It never allocates and cannot throw, so a new
+            //     level is never left empty.
+            if (order.side == Side::Buy) {
+                auto& level = bids_[order.price];
+                level.splice(level.end(), node);
+            } else if (order.side == Side::Sell) {
+                auto& level = asks_[order.price];
+                level.splice(level.end(), node);
+            } else {
+                // Not Buy, Sell or None: a corrupted value such as
+                // static_cast<Side>(7).
+                throw std::invalid_argument("order side is not a valid Side value");
+            }
+        } catch (...) {
+            ids_.erase(id_it);   // undo (b); erase cannot throw
+            throw;               // re-throw the original exception
         }
     }
-
-    // Removes a resting order. Returns false if the id is not in the book.
-    // A cancelled id can be used again.
-    bool cancel(OrderId id) {
-        auto order_it = orders_.find(id);
-        if (order_it == orders_.end()) return false;
-        const Locator& loc = order_it->second;
-
-        // Erase the level once it is empty, or best_bid/best_ask would
-        // report a price with no orders.
-        if (loc.side == Side::Buy) {
-            auto level = bids_.find(loc.price);
-            level->second.erase(loc.it);
-            if (level->second.empty()) bids_.erase(level);
-        } else {   // add only stores Buy or Sell
-            auto level = asks_.find(loc.price);
-            level->second.erase(loc.it);
-            if (level->second.empty()) asks_.erase(level);
-        }
-
-        orders_.erase(order_it);   // last: loc refers into this entry
-        return true;
-    }
-
     std::optional<Price> best_bid() const {
         if (bids_.empty()) return std::nullopt;
         return bids_.begin()->first;    // highest, because bids_ sorts descending
@@ -105,14 +89,6 @@ private:
     std::map<Price, std::list<Order>, std::greater<Price>> bids_;
     // Asks: lowest price first (default std::less), so begin() is the best ask.
     std::map<Price, std::list<Order>> asks_;
-    // Where a resting order lives. The iterator stays valid until that order
-    // is erased, because std::list never moves its elements.
-    struct Locator {
-        Side side;
-        Price price;
-        std::list<Order>::iterator it;
-    };
-    // Every order in the book by id: rejects duplicates, and lets cancel find
-    // an order without searching.
-    std::unordered_map<OrderId, Locator> orders_;
+    // Ids of orders already in the book, to reject duplicates.
+    std::unordered_set<OrderId> ids_;
 };

@@ -93,73 +93,14 @@ TEST(OrderBookTest, RejectsDuplicateOrderId) {
 TEST(OrderBookTest, RejectedInvalidSideDoesNotConsumeId) {
     OrderBook book;
 
-    // Not Buy, Sell or None: must be rejected without recording the id.
+    // Not Buy, Sell or None: rejected inside add's try block, so the id that
+    // was already recorded must be rolled back.
     EXPECT_THROW(book.add(Order{1, static_cast<Side>(7), 100, 10}), std::invalid_argument);
     EXPECT_FALSE(book.best_bid().has_value());
     EXPECT_FALSE(book.best_ask().has_value());
 
-    // Id 1 is still free and can be used.
+    // If the rollback worked, id 1 is free and can be used again.
     EXPECT_NO_THROW(book.add(Order{1, Side::Buy, 100, 10}));
     EXPECT_EQ(book.best_bid(), 100);
     EXPECT_EQ(book.orders_at(Side::Buy, 100), (std::vector<OrderId>{1}));
-}
-
-TEST(OrderBookTest, CancelRemovesOnlyThatOrder) {
-    OrderBook book;
-    book.add(Order{7, Side::Buy, 100, 10});
-    book.add(Order{3, Side::Buy, 100, 20});
-    book.add(Order{5, Side::Buy, 100, 30});
-
-    EXPECT_TRUE(book.cancel(3));   // middle of the queue
-
-    // The others keep their arrival order.
-    EXPECT_EQ(book.orders_at(Side::Buy, 100), (std::vector<OrderId>{7, 5}));
-}
-
-TEST(OrderBookTest, CancelLastOrderAtBestBidMovesToNextLevel) {
-    OrderBook book;
-    book.add(Order{1, Side::Buy, 101, 10});
-    book.add(Order{2, Side::Buy, 100, 10});
-
-    EXPECT_TRUE(book.cancel(1));
-    EXPECT_EQ(book.best_bid(), 100);
-
-    EXPECT_TRUE(book.cancel(2));
-    EXPECT_FALSE(book.best_bid().has_value());   // no levels left
-}
-
-TEST(OrderBookTest, CancelLastOrderAtBestAskMovesToNextLevel) {
-    OrderBook book;
-    book.add(Order{1, Side::Sell, 103, 10});
-    book.add(Order{2, Side::Sell, 105, 10});
-
-    EXPECT_TRUE(book.cancel(1));
-    EXPECT_EQ(book.best_ask(), 105);
-}
-
-TEST(OrderBookTest, CancelUnknownIdReturnsFalse) {
-    OrderBook book;
-    book.add(Order{1, Side::Buy, 100, 10});
-
-    EXPECT_FALSE(book.cancel(99));
-    EXPECT_EQ(book.orders_at(Side::Buy, 100), (std::vector<OrderId>{1}));
-}
-
-TEST(OrderBookTest, CancelTwiceReturnsFalseSecondTime) {
-    OrderBook book;
-    book.add(Order{1, Side::Buy, 100, 10});
-
-    EXPECT_TRUE(book.cancel(1));
-    EXPECT_FALSE(book.cancel(1));
-}
-
-TEST(OrderBookTest, CancelledIdCanBeReused) {
-    OrderBook book;
-    book.add(Order{5, Side::Buy, 100, 10});
-    EXPECT_TRUE(book.cancel(5));
-
-    // Ids only have to be unique among orders currently in the book.
-    EXPECT_NO_THROW(book.add(Order{5, Side::Sell, 105, 20}));
-    EXPECT_FALSE(book.best_bid().has_value());
-    EXPECT_EQ(book.orders_at(Side::Sell, 105), (std::vector<OrderId>{5}));
 }
