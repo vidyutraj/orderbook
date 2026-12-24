@@ -1,0 +1,169 @@
+LEARNINGS
+=========
+
+[2026-12-19] Heap-use-after-free from std::vector reallocation (scratch/diag1.cpp)
+-------------------------------------------------------------------------------
+
+What happened
+  Original code took a reference into the vector, then grew it:
+
+      std::vector<int> v = {1, 2, 3};   // capacity 3
+      int& first = v[0];                // reference into the current buffer
+      v.push_back(4);                   // full -> allocates a bigger buffer,
+                                        //   moves elements, FREES the old one
+      std::cout << first << '\n';       // reads freed memory
+
+  AddressSanitizer reported:
+      ERROR: AddressSanitizer: heap-use-after-free ... in main diag1.cpp:8
+      freed by ... vector::push_back ... diag1.cpp:7
+
+How to read the ASan report
+  - First stack ("READ of size 4"): where the bad access happened  -> line 8
+  - "freed by thread T0 here":       who freed the memory          -> push_back, line 7
+  - "previously allocated by":       where the memory came from    -> vector's original buffer
+
+Fix
+  Take the reference AFTER the operation that can reallocate:
+
+      v.push_back(4);
+      int& first = v[0];   // points into the new, live buffer
+      std::cout << first << '\n';
+
+  Result: prints 1, exits 0, no sanitizer errors.
+
+Rule
+  Any operation that can grow a std::vector (push_back, emplace_back, insert,
+  resize, reserve) may reallocate, and that invalidates ALL existing
+  references, pointers, and iterators into it.
+
+Why it matters for the order book
+  Don't hold references/pointers to orders stored in a std::vector across
+  inserts. Options:
+    - store indexes or order IDs instead of references
+    - use a container with stable element addresses (e.g. std::list,
+      or std::deque when only adding/removing at the ends)
+    - reserve() enough capacity up front (only safe if the bound is guaranteed)
+
+
+[2026-12-19] Setup note: Command Line Tools on an older macOS
+-------------------------------------------------------------
+  `xcode-select --install` failed with "not currently available from the
+  Software Update server" on macOS 26.1. Fix: download Command Line Tools
+  manually from developer.apple.com/download/all and pick a version whose
+  minimum macOS is <= your installed version (26.4.1 required 26.2+).
+  For this C++20 + sanitizers project, any 26.x toolchain works.
+
+
+[2026-12-19] Designing the Order struct (include/order.hpp)
+-----------------------------------------------------------
+
+    enum class Side : std::uint8_t { None = 0, Buy, Sell };
+    using Price    = std::int64_t;    // ticks: $100.25 -> 10025
+    using OrderId  = std::uint64_t;
+    using Quantity = std::int64_t;
+    struct Order { OrderId id; Side side; Price price; Quantity quantity; };
+    // sizeof(Order) == 32
+
+1) Side: enum class, not bool or string
+  bool:
+    - meaningless at the call site: Order{1, true, 10025, 5} -- is true buy?
+    - ints, pointers, etc. convert to bool silently -> wrong args compile
+    - only two states, no room to extend
+  string ("buy"/"sell"):
+    - typos ("Buy", "bye") compile and fail at runtime
+    - slow char-by-char compares, 24+ bytes, maybe a heap allocation per order
+  enum class:
+    - only the named values can be written without an explicit cast
+      (static_cast<Side>(7) still compiles, so add() has to check for it)
+    - None = 0, so a forgotten side (Side{}) is None, not silently a Buy
+    - scoped names (no clashes with other enums)
+    - NO implicit conversion to int/bool. Verified:
+        bool b = o.side;  -> error: cannot initialize a variable of type
+                             'bool' with an lvalue of type 'Side'
+    - switch missing a case -> compiler warning
+    - ": std::uint8_t" makes it 1 byte
+
+2) Price: integer ticks, never double
+  Experiment:
+      0.1 + 0.2 == 0.3       -> false
+      0.1 + 0.2              =  0.30000000000000004
+      0.3                    =  0.29999999999999999
+      (long)(1.15 * 100)     =  114   (not 115!)
+  Binary floating point can't represent most decimal fractions exactly.
+  Why it matters for a matching engine:
+    - matching is "bid >= ask": tiny errors cause missed or wrong fills
+    - price levels are map keys: "equal" prices that differ in the last bit
+      become two levels, breaking first-come-first-served (time priority)
+    - converting from dollars can truncate a cent; adding many small amounts
+      builds up rounding error; results must be exactly reproducible
+  Integers are exact. Convert to dollars only for display.
+
+3) Integer types (<cstdint>)
+  id       uint64_t  a label that only counts up, no arithmetic -> unsigned.
+                     32-bit (~4.3e9) can run out in days at exchange
+                     volumes; 64-bit never will.
+  price    int64_t   differences/spreads can be negative; real prices have
+                     gone negative (oil futures, April 2020). Huge range in cents.
+  quantity int64_t   SIGNED on purpose: matching subtracts (qty - fill).
+                     Over-fill bug with uint32_t: 5 - 7 = 4294967294, which
+                     looks like a real order and quietly corrupts the book.
+                     With signed: -2, caught by assert(qty >= 0).
+                     64-bit so totals at a price level can't overflow.
+  Rule of thumb: unsigned for bit patterns and labels; signed for numbers you
+  do arithmetic on. Smaller (32-bit) fields only once benchmarks say so (v2).
+
+
+[2026-12-24] OrderBook: resting orders (include/order_book.hpp)
+---------------------------------------------------------------
+
+1) Data structure
+      std::map<Price, std::list<Order>, std::greater<Price>> bids_;
+      std::map<Price, std::list<Order>>                      asks_;
+      std::unordered_set<OrderId>                            ids_;
+  - map keeps price levels sorted. Bids sort descending and asks ascending,
+    so begin() is the best price on both sides.
+  - list keeps arrival order within a level (time priority). Its elements
+    never move, so iterators stay valid until that order is erased. This
+    avoids the std::vector problem from the first entry.
+  - unordered_set rejects duplicate ids in O(1) on average.
+
+2) add() is all or nothing (strong exception guarantee)
+  - Validate first: side, quantity > 0, id not already used.
+  - Do work that can throw before changing the book: allocate the list node
+    in a local list.
+  - Record the id, then find or create the level and splice the node in.
+    splice only relinks pointers: no allocation, cannot throw, so a new
+    level is never left empty.
+  - If creating the level throws, catch, erase the id, and re-throw with a
+    plain `throw;` (keeps the original exception).
+
+3) Lookups
+  - best_bid / best_ask return std::optional<Price>: an empty book has no
+    best price, and 0 or -1 could be mistaken for a real price.
+  - In a read, use find(), not map[]: [] creates an empty level when the
+    price is missing (and won't compile in a const function).
+
+4) Testing
+  - Use ids out of order (7, 3, 5) so the test proves arrival order, not
+    id order.
+  - After a rejected order, also check that the book is unchanged, and that
+    the id can be used again if it was rolled back.
+
+
+CURRENT STATUS [2026-12-24]
+---------------------------
+Done
+  - Order types, add() with validation and rollback, best_bid, best_ask,
+    orders_at. 13 tests pass under ASan + UBSan.
+
+Not done yet
+  - No matching: a buy at 105 rests next to a sell at 103 (crossed book).
+  - No cancel: ids_ knows an id exists, but not where the order is.
+  - Tests don't check stored quantity, or arrival order on the sell side.
+
+Next
+  1. Cancel: replace ids_ with an unordered_map from id to side, price and
+     list iterator. Erase the price level when its last order is removed.
+  2. Matching: fill against the other side while prices cross, return the
+     trades, rest what is left.
+  3. v2: benchmark a Release build with SANITIZE=OFF before optimizing.
