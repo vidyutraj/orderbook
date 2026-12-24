@@ -24,38 +24,19 @@ public:
             throw std::invalid_argument("duplicate order id");
         }
 
-        // 2. Store the order, all or nothing: if anything below throws
-        //    (e.g. std::bad_alloc), the book is left exactly as it was.
-
-        // (a) Allocate the order's list node before touching the book.
-        //     If this throws, nothing has changed.
-        std::list<Order> node{order};
-
-        // (b) Record the id. Inserting one element is all or nothing:
-        //     if it throws, ids_ is unchanged.
-        auto id_it = ids_.insert(order.id).first;
-
-        try {
-            // (c) Find or create the price level. If creating it throws,
-            //     the map is unchanged.
-            // (d) splice moves the node into the level by relinking
-            //     pointers. It never allocates and cannot throw, so a new
-            //     level is never left empty.
-            if (order.side == Side::Buy) {
-                auto& level = bids_[order.price];
-                level.splice(level.end(), node);
-            } else if (order.side == Side::Sell) {
-                auto& level = asks_[order.price];
-                level.splice(level.end(), node);
-            } else {
-                // Not Buy, Sell or None: a corrupted value such as
-                // static_cast<Side>(7).
-                throw std::invalid_argument("order side is not a valid Side value");
-            }
-        } catch (...) {
-            ids_.erase(id_it);   // undo (b); erase cannot throw
-            throw;               // re-throw the original exception
+        // 2. Add the order to the back of its price level ([] creates the
+        //    level if needed), then record its id.
+        // TODO: not all or nothing if memory runs out (std::bad_alloc) partway.
+        if (order.side == Side::Buy) {
+            bids_[order.price].push_back(order);
+        } else if (order.side == Side::Sell) {
+            asks_[order.price].push_back(order);
+        } else {
+            // Not Buy, Sell or None: a corrupted value such as
+            // static_cast<Side>(7).
+            throw std::invalid_argument("order side is not a valid Side value");
         }
+        ids_.insert(order.id);
     }
     std::optional<Price> best_bid() const {
         if (bids_.empty()) return std::nullopt;

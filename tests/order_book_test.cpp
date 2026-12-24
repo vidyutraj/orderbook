@@ -93,13 +93,12 @@ TEST(OrderBookTest, RejectsDuplicateOrderId) {
 TEST(OrderBookTest, RejectedInvalidSideDoesNotConsumeId) {
     OrderBook book;
 
-    // Not Buy, Sell or None: rejected inside add's try block, so the id that
-    // was already recorded must be rolled back.
+    // Not Buy, Sell or None: must be rejected without recording the id.
     EXPECT_THROW(book.add(Order{1, static_cast<Side>(7), 100, 10}), std::invalid_argument);
     EXPECT_FALSE(book.best_bid().has_value());
     EXPECT_FALSE(book.best_ask().has_value());
 
-    // If the rollback worked, id 1 is free and can be used again.
+    // Id 1 is still free and can be used.
     EXPECT_NO_THROW(book.add(Order{1, Side::Buy, 100, 10}));
     EXPECT_EQ(book.best_bid(), 100);
     EXPECT_EQ(book.orders_at(Side::Buy, 100), (std::vector<OrderId>{1}));
